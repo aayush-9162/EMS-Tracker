@@ -179,5 +179,9 @@ CREATE TABLE IF NOT EXISTS user_orgs (
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash  TEXT PRIMARY KEY,
   admin_id    INTEGER NOT NULL,
-  expires_at  INTEGER NOT NULL
+  expires_at  INTEGER NOT NULL,
+  created_at  INTEGER NOT NULL DEFAULT 0,   -- when this sign-in happened
+  last_seen   INTEGER NOT NULL DEFAULT 0,   -- last request made with it
+  ip          TEXT    NOT NULL DEFAULT '',  -- client IP at sign-in
+  user_agent  TEXT    NOT NULL DEFAULT ''   -- browser/device at sign-in
 ) WITHOUT ROWID;

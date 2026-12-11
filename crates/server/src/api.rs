@@ -1364,6 +1364,8 @@ pub fn routes() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
         .route("/api/me", get(crate::auth::me))
         .route("/api/password", post(crate::auth::change_password))
+        .route("/api/sessions", get(crate::auth::sessions))
+        .route("/api/sessions/{id}", delete(crate::auth::revoke_session))
         .route("/api/orgs", get(list_orgs).post(create_org))
         .route("/api/orgs/{id}", patch(rename_org).delete(delete_org))
         .route("/api/users", get(list_users).post(create_user))

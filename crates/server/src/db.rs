@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 
 const SCHEMA: &str = include_str!("schema.sql");
 /// Version of the layout in `schema.sql`, kept in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 /// Name of the organisation that takes over everything recorded before
 /// organisations existed. It can be renamed in the console.
 pub const FIRST_ORG_NAME: &str = "Default";
@@ -152,6 +152,11 @@ fn prepare(conn: &mut Connection, path: &Path) -> anyhow::Result<()> {
     ensure_column(conn, "inventory", "logs", "TEXT")?;
     // An existing single-admin database: that admin becomes the owner.
     ensure_column(conn, "admins", "role", "TEXT NOT NULL DEFAULT 'owner'")?;
+    // Login-session details, so the console can list and sign out active sessions.
+    ensure_column(conn, "sessions", "created_at", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "sessions", "last_seen", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "sessions", "ip", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "sessions", "user_agent", "TEXT NOT NULL DEFAULT ''")?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }

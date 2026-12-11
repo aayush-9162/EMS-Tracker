@@ -117,6 +117,12 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ").map(str::trim)
 }
 
+/// The browser/device string a sign-in came from, capped so a crafted header
+/// cannot bloat the row.
+fn user_agent(headers: &HeaderMap) -> String {
+    headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").chars().take(200).collect()
+}
+
 fn session_cookie(token: &str, max_age: i64, secure: bool) -> HeaderValue {
     let secure = if secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"))
@@ -168,8 +174,17 @@ pub async fn login(
 
     let token = random_hex(32);
     let token_hash = sha256_hex(&token);
+    let now = now_s();
+    let ua = user_agent(&headers);
+    let sign_in_ip = ip.clone();
     st.db
-        .write(move |tx| tx.execute("INSERT INTO sessions (token_hash, admin_id, expires_at) VALUES (?1, ?2, ?3)", params![token_hash, admin_id, now_s() + SESSION_TTL_S]))
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO sessions (token_hash, admin_id, expires_at, created_at, last_seen, ip, user_agent)
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)",
+                params![token_hash, admin_id, now + SESSION_TTL_S, now, sign_in_ip, ua],
+            )
+        })
         .await?;
 
     let mut res = Json(json!({ "ok": true, "username": username })).into_response();
@@ -189,6 +204,54 @@ pub async fn logout(State(st): State<Arc<AppState>>, headers: HeaderMap) -> ApiR
 
 pub async fn me(State(st): State<Arc<AppState>>, Extension(admin): Extension<Admin>) -> Json<serde_json::Value> {
     Json(json!({ "username": admin.username, "role": admin.role, "access": st.access_json(admin.id) }))
+}
+
+/// The signed-in user's own active login sessions, newest activity first, with
+/// the one that made this request marked `current`.
+pub async fn sessions(State(st): State<Arc<AppState>>, Extension(admin): Extension<Admin>, headers: HeaderMap) -> ApiResult<Json<serde_json::Value>> {
+    let current = cookie(&headers, COOKIE).map(|t| sha256_hex(&t)).unwrap_or_default();
+    let id = admin.id;
+    let now = now_s();
+    let rows = st
+        .db
+        .read(move |c| {
+            let mut s = c.prepare(
+                "SELECT token_hash, created_at, last_seen, expires_at, ip, user_agent
+                 FROM sessions WHERE admin_id = ?1 AND expires_at > ?2 ORDER BY last_seen DESC, created_at DESC",
+            )?;
+            let rows = s
+                .query_map(params![id, now], |r| {
+                    let th: String = r.get(0)?;
+                    let is_current = th == current;
+                    Ok(json!({
+                        "id": th,
+                        "created_at": r.get::<_, i64>(1)?,
+                        "last_seen": r.get::<_, i64>(2)?,
+                        "expires_at": r.get::<_, i64>(3)?,
+                        "ip": r.get::<_, String>(4)?,
+                        "user_agent": r.get::<_, String>(5)?,
+                        "current": is_current,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await?;
+    Ok(Json(json!({ "sessions": rows })))
+}
+
+/// Signs out one of the signed-in user's own sessions (only their own, by its id).
+pub async fn revoke_session(
+    State(st): State<Arc<AppState>>,
+    Extension(admin): Extension<Admin>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let admin_id = admin.id;
+    let removed = st
+        .db
+        .write(move |tx| tx.execute("DELETE FROM sessions WHERE token_hash = ?1 AND admin_id = ?2", params![id, admin_id]))
+        .await?;
+    Ok(Json(json!({ "ok": true, "removed": removed })))
 }
 
 /// Whether `password` is the signed-in administrator's. Asked again before
@@ -242,20 +305,40 @@ pub async fn change_password(
 pub async fn require_auth(State(st): State<Arc<AppState>>, mut req: Request, next: Next) -> Response {
     if let Some(token) = cookie(req.headers(), COOKIE) {
         let hash = sha256_hex(&token);
+        let read_hash = hash.clone();
+        let now = now_s();
+        // The caller's current IP and device, used to keep the session row fresh.
+        let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+        let now_ip = peer.map(|p| st.client_ip(req.headers(), p)).unwrap_or_default();
+        let now_ua = user_agent(req.headers());
         let found = st
             .db
             .read(move |c| {
                 c.query_row(
-                    "SELECT a.id, a.username, a.role FROM sessions s JOIN admins a ON a.id = s.admin_id
+                    "SELECT a.id, a.username, a.role, s.last_seen, s.ip FROM sessions s JOIN admins a ON a.id = s.admin_id
                      WHERE s.token_hash = ?1 AND s.expires_at > ?2",
-                    params![hash, now_s()],
-                    |r| Ok(Admin { id: r.get(0)?, username: r.get(1)?, role: r.get(2)? }),
+                    params![read_hash, now],
+                    |r| Ok((Admin { id: r.get(0)?, username: r.get(1)?, role: r.get(2)? }, r.get::<_, i64>(3)?, r.get::<_, String>(4)?)),
                 )
                 .optional()
             })
             .await;
         match found {
-            Ok(Some(admin)) => {
+            Ok(Some((admin, last_seen, ip))) => {
+                // Keep the session's activity and device fresh: write at most once a
+                // minute, but also immediately when IP/device are not yet recorded
+                // (sessions that pre-date session tracking).
+                if now - last_seen > 60 || ip.is_empty() {
+                    let _ = st
+                        .db
+                        .write(move |tx| {
+                            tx.execute(
+                                "UPDATE sessions SET last_seen = ?1, ip = ?2, user_agent = ?3 WHERE token_hash = ?4",
+                                params![now, now_ip, now_ua, hash],
+                            )
+                        })
+                        .await;
+                }
                 req.extensions_mut().insert(admin);
                 return next.run(req).await;
             }
@@ -289,6 +372,10 @@ fn required(method: &Method, path: &str) -> Need {
     let is_get = method == Method::GET;
     if path == "/api/me" || path == "/api/password" {
         return AnyUser;
+    }
+    // Login sessions are the main admin's (owner's) own; members do not see them.
+    if path == "/api/sessions" || path.starts_with("/api/sessions/") {
+        return Owner;
     }
     // Owner-only: managing users, organisations, and the shared agent program.
     if path == "/api/users" || path.starts_with("/api/users/") || path == "/api/agent-program" {
@@ -366,6 +453,8 @@ mod tests {
         let get = |p| required(&Method::GET, p);
         let post = |p| required(&Method::POST, p);
         assert!(matches!(get("/api/me"), AnyUser));
+        assert!(matches!(get("/api/sessions"), Owner));
+        assert!(matches!(required(&Method::DELETE, "/api/sessions/abc"), Owner));
         assert!(matches!(get("/api/orgs"), AnyUser));
         assert!(matches!(post("/api/orgs"), Owner));
         assert!(matches!(post("/api/users"), Owner));

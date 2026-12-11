@@ -20,8 +20,15 @@
   </div>
 
   <div id="app" class="app" hidden>
-    <aside class="side">
-      <div class="brand"><span class="brand-dot"></span>EMS Console</div>
+    <div class="mobilebar">
+      <button id="nav-toggle" class="nav-toggle" aria-label="Menu" aria-expanded="false" aria-controls="side">
+        <span class="bars-icon" aria-hidden="true"></span>
+      </button>
+      <span class="brand"><span class="brand-dot"></span>EMS Console</span>
+    </div>
+    <div id="nav-scrim" class="nav-scrim"></div>
+    <aside class="side" id="side">
+      <div class="brand side-brand"><span class="brand-dot"></span>EMS Console</div>
       <label class="org-pick">Organisation
         <select id="org" aria-label="Organisation"></select>
       </label>
@@ -67,6 +74,10 @@
 
       <!-- Overview -->
       <section id="page-overview" class="page active">
+        <div class="row" id="ov-installer-row" hidden>
+          <button id="ov-download-installer" class="small primary">Download installer</button>
+          <span class="hint">Run it on a computer to add it to this organisation. More installer options are under Settings.</span>
+        </div>
         <div class="tiles" id="tiles"></div>
         <div class="card" id="system-card" hidden></div>
         <div class="grid two wide-left">
@@ -343,6 +354,11 @@
               <label>New password <input type="password" id="pw-new" autocomplete="new-password" minlength="8" required /></label>
               <div class="row"><button class="primary">Change</button><span id="password-msg" class="hint" role="status"></span></div>
             </form>
+            <div class="card stack" id="sessions-card" hidden>
+              <h3>Login sessions</h3>
+              <p class="hint">The devices currently signed in to your account. Open this to review them and sign out any you do not recognise.</p>
+              <div class="row"><button type="button" id="open-sessions">View login sessions</button></div>
+            </div>
             <div class="card">
               <h3>Server</h3>
               <dl id="server-info" class="kv"></dl>
@@ -352,6 +368,12 @@
       </section>
     </main>
   </div>
+
+  <dialog id="sessions-dialog">
+    <div class="dialog-head"><h3>Login sessions</h3><button id="sessions-close" class="link">Close</button></div>
+    <p class="hint">Devices signed in to your account. Signing one out ends it on that device immediately; it will have to sign in again.</p>
+    <div id="sessions-body" class="sessions"></div>
+  </dialog>
 
   <dialog id="titles-dialog">
     <div class="dialog-head"><h3 id="titles-heading"></h3><button id="titles-close" class="link">Close</button></div>

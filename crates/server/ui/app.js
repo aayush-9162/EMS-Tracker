@@ -814,6 +814,13 @@ function updatePermUI() {
     const el = $(sel);
     if (el) el.disabled = !installer;
   });
+  const ovRow = $('#ov-installer-row');
+  if (ovRow) ovRow.hidden = !installer || state.org == null;
+  // Login sessions are for the main admin (owner) only.
+  const sessCard = $('#sessions-card');
+  if (sessCard) sessCard.hidden = !isOwner();
+  const ovBtn = $('#ov-download-installer');
+  if (ovBtn) ovBtn.textContent = state.agentAvailable ? 'Download installer' : 'Download ems-agent.json';
 }
 
 // ---------------------------------------------------------------------------
@@ -1218,6 +1225,54 @@ $('#clear-activity').addEventListener('click', () => {
 
 $('#download-installer').addEventListener('click', () => downloadInstaller(state.org));
 $('#download-setup-file').addEventListener('click', () => downloadInstaller(state.org, 'agent-setup'));
+$('#ov-download-installer').addEventListener('click', () => downloadInstaller(state.org, state.agentAvailable ? 'agent-installer' : 'agent-setup'));
+
+// Login sessions: a reviewer of the signed-in account's own active sessions.
+function deviceLabel(ua) {
+  if (!ua) return 'Unknown device';
+  const browser = /Edg\//.test(ua) ? 'Edge' : /OPR\/|Opera/.test(ua) ? 'Opera' : /Chrome\//.test(ua) ? 'Chrome'
+    : /Firefox\//.test(ua) ? 'Firefox' : /Safari\//.test(ua) ? 'Safari' : 'Browser';
+  const os = /Windows/.test(ua) ? 'Windows' : /Android/.test(ua) ? 'Android' : /iPhone|iPad|iOS/.test(ua) ? 'iOS'
+    : /Mac OS X|Macintosh/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : '';
+  return os ? `${browser} · ${os}` : browser;
+}
+
+async function loadSessions() {
+  const body = $('#sessions-body');
+  body.innerHTML = '<p class="empty">Loading…</p>';
+  try {
+    const list = (await api('/sessions')).sessions || [];
+    if (!list.length) { body.innerHTML = '<p class="empty">No active sessions.</p>'; return; }
+    body.innerHTML = list.map((s) => {
+      const meta = [
+        s.ip ? esc(s.ip) : 'unknown IP',
+        s.created_at ? 'since ' + esc(fmtWhen(s.created_at)) : 'signed in earlier',
+        'last active ' + (s.last_seen ? esc(fmtAgo(s.last_seen)) : 'unknown'),
+      ].join(' · ');
+      const act = s.current
+        ? '<span class="chip">This device</span>'
+        : `<button class="small danger" data-revoke="${esc(s.id)}">Sign out</button>`;
+      return `<div class="session-row${s.current ? ' current' : ''}">
+        <div class="session-main"><div class="session-name">${esc(deviceLabel(s.user_agent))}</div>
+        <div class="session-meta">${meta}</div></div>
+        <div class="session-act">${act}</div></div>`;
+    }).join('');
+  } catch {
+    body.innerHTML = '<p class="empty">Could not load sessions.</p>';
+  }
+}
+
+$('#open-sessions').addEventListener('click', () => { $('#sessions-dialog').showModal(); loadSessions(); });
+$('#sessions-close').addEventListener('click', () => $('#sessions-dialog').close());
+$('#sessions-body').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-revoke]');
+  if (!b) return;
+  if (!window.confirm('Sign out this session? That device will have to sign in again.')) return;
+  guarded(null, async () => {
+    await api('/sessions/' + encodeURIComponent(b.dataset.revoke), { method: 'DELETE' });
+    loadSessions();
+  });
+});
 
 $('#api-key-create').addEventListener('click', () => guarded(null, async () => {
   const res = await api('/settings/api-key', { method: 'POST' });
@@ -1429,6 +1484,7 @@ function go(page) {
   updatePermUI();
   $('#global-filters').hidden = !PAGES[page].filters;
   if (location.hash !== '#' + page) history.replaceState(null, '', '#' + page);
+  closeNav();
   reload();
 }
 
@@ -1436,6 +1492,23 @@ $('#nav').addEventListener('click', (e) => {
   const b = e.target.closest('button[data-page]');
   if (b) go(b.dataset.page);
 });
+
+// Mobile navigation drawer.
+function closeNav() {
+  $('#app').classList.remove('nav-open');
+  const t = $('#nav-toggle');
+  if (t) t.setAttribute('aria-expanded', 'false');
+}
+(() => {
+  const toggle = $('#nav-toggle');
+  if (toggle) toggle.addEventListener('click', () => {
+    const open = $('#app').classList.toggle('nav-open');
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+  });
+  const scrim = $('#nav-scrim');
+  if (scrim) scrim.addEventListener('click', closeNav);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeNav(); });
+})();
 
 // Deep links and the browser's back/forward buttons.
 window.addEventListener('hashchange', () => {
