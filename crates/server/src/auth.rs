@@ -404,6 +404,12 @@ fn required(method: &Method, path: &str) -> Need {
     if path.starts_with("/api/machines/") && path.ends_with("/command") {
         return Org("control");
     }
+    // Driving a computer's Wi-Fi (scan / save / connect) and the live-mode session are control.
+    if path == "/api/wifi/live"
+        || (path.starts_with("/api/machines/") && (path.ends_with("/wifi/scan") || path.ends_with("/wifi/save") || path.ends_with("/wifi/connect")))
+    {
+        return Org("control");
+    }
     if path.starts_with("/api/machines/") {
         // Removing a computer is "control"; editing its label is a viewer's edit.
         return if method == Method::DELETE { Org("control") } else { Org("view") };

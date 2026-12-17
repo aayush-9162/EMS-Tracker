@@ -40,6 +40,7 @@
         <button data-page="words">Blacklist words</button>
         <button data-page="categories">Categories</button>
         <button data-page="machines">Computers</button>
+        <button data-page="wifi">Wi-Fi</button>
         <button data-page="settings">Settings</button>
         <button data-page="orgs" class="nav-apart">Organisations</button>
         <button data-page="users">Users</button>
@@ -233,6 +234,52 @@
           <thead><tr><th>Status</th><th>Computer</th><th>User</th><th>Label</th><th>System</th><th>Agent</th><th>Address</th><th>Last seen</th><th></th></tr></thead>
           <tbody id="machines-body"></tbody>
         </table></div>
+      </section>
+
+      <!-- Wi-Fi -->
+      <section id="page-wifi" class="page">
+        <div class="card" id="wifi-setup">
+          <h3>Live Wi-Fi session</h3>
+          <p class="hint">Pick the computers you want to manage, then start a live session. Those computers switch to checking in every few seconds for about ten minutes, so a scan or a change happens while you watch instead of waiting for the next five-minute check-in. Computers that are offline join in when they next come online. The session ends on its own; you can also end it early.</p>
+          <div id="wifi-pick" class="wifi-pick"></div>
+          <div class="row">
+            <button class="small" id="wifi-select-online" type="button">Select online</button>
+            <button class="small" id="wifi-select-none" type="button">Clear</button>
+            <span class="grow"></span>
+            <span id="wifi-pick-count" class="muted"></span>
+            <button class="primary" id="wifi-start" type="button">Start live session</button>
+          </div>
+          <p id="wifi-setup-msg" class="hint" role="status"></p>
+        </div>
+
+        <div id="wifi-live" hidden>
+          <div class="card">
+            <div class="row">
+              <span class="status online" id="wifi-live-badge">Live</span>
+              <span id="wifi-live-info" class="muted"></span>
+              <span class="grow"></span>
+              <button class="small" id="wifi-scan-all" type="button">Scan all</button>
+              <button class="small danger" id="wifi-end" type="button">End session</button>
+            </div>
+            <h3 class="spaced">Change the Wi-Fi on the selected computers</h3>
+            <p class="hint">Two steps, so no computer is ever stranded. <b>1 — Save</b> stores the network and password on every selected computer; they keep their current connection and show <b>Ready to connect</b>. <b>2 — Connect</b> (any time later — even the next day) makes the ready computers all switch to it. Changing a router password? Save the new password on every computer first, then change the router, then press Connect.</p>
+            <form id="wifi-save-form" class="row">
+              <input id="wifi-ssid" placeholder="Network name (SSID)" autocomplete="off" required />
+              <input id="wifi-pass" type="text" placeholder="Password (blank for open)" autocomplete="off" />
+              <button class="primary" type="submit" id="wifi-save-btn">Save to selected</button>
+              <button type="button" id="wifi-connect-btn" disabled>Connect now</button>
+            </form>
+            <p id="wifi-connect-msg" class="hint" role="status"></p>
+          </div>
+
+          <div class="card" id="wifi-common-card">
+            <h3>Networks every selected computer can see</h3>
+            <p class="hint">In range of all the computers in this session — the safe ones to move everyone onto. Click one to fill it in above.</p>
+            <div id="wifi-common" class="pills"></div>
+          </div>
+
+          <div id="wifi-computers" class="wifi-grid"></div>
+        </div>
       </section>
 
       <!-- Organisations -->

@@ -804,6 +804,8 @@ function applyRole() {
 function updatePermUI() {
   const settingsBtn = $('#nav button[data-page="settings"]');
   if (settingsBtn) settingsBtn.hidden = !(isOwner() || can('settings'));
+  const wifiBtn = $('#nav button[data-page="wifi"]');
+  if (wifiBtn) wifiBtn.hidden = !can('control');
   const blocking = can('blocking');
   ['#block-form', '#word-form', '#keyword-form', '#domain-cat-form'].forEach((sel) => {
     const el = $(sel);
@@ -1436,6 +1438,353 @@ $('#apps-search').addEventListener('input', renderInstalledApps);
 $('#apps-close').addEventListener('click', () => $('#apps-dialog').close());
 
 // ---------------------------------------------------------------------------
+// Wi-Fi (live sessions, scan, connect)
+// ---------------------------------------------------------------------------
+
+const wifiState = { active: false, sessionUuids: [], staged: [], uuids: [], until: 0, interval: 5, reports: {}, connecting: {}, timer: null };
+
+function wifiSelected() {
+  return $$('#wifi-pick input[type="checkbox"]:checked').map((c) => c.value);
+}
+
+/** The machines shown in the live area: the live-session picks plus anything staged. */
+function recomputeWifiUuids() {
+  const set = new Set();
+  if (wifiState.active) wifiState.sessionUuids.forEach((u) => set.add(u));
+  wifiState.staged.forEach((s) => set.add(s.uuid));
+  wifiState.uuids = [...set];
+}
+
+/** The network staged on a computer, from its latest report or the staged list. */
+function wifiPendingFor(u) {
+  const r = wifiState.reports[u];
+  if (r && r.pending) return r.pending;
+  const s = wifiState.staged.find((x) => x.uuid === u);
+  return s ? { ssid: s.ssid, saved: s.saved, saved_at: s.saved_at } : null;
+}
+
+async function refreshStaged() {
+  try {
+    const d = await api('/wifi/staged');
+    wifiState.staged = d.machines || [];
+  } catch { /* leave the last known staged list in place */ }
+  recomputeWifiUuids();
+}
+
+function wifiSortedMachines() {
+  return state.machines
+    .slice()
+    .sort((a, b) => (b.online - a.online) || String(a.label || a.hostname || '').localeCompare(String(b.label || b.hostname || ''), undefined, { numeric: true, sensitivity: 'base' }));
+}
+
+function renderWifiPick() {
+  const chosen = new Set(wifiState.active ? wifiState.sessionUuids : wifiSelected());
+  $('#wifi-pick').innerHTML = wifiSortedMachines().map((m) => `
+    <label>
+      <input type="checkbox" value="${esc(m.machine_uuid)}" ${chosen.has(m.machine_uuid) ? 'checked' : ''} ${wifiState.active ? 'disabled' : ''} />
+      <span>${esc(machineName(m))}</span>
+      <span class="status ${m.online ? 'online' : ''}">${m.online ? 'online' : 'offline'}</span>
+    </label>`).join('') || `<p class="hint" style="margin:0">No computers in ${esc(orgName())} yet. Add one under Computers first.</p>`;
+  updateWifiPickCount();
+}
+
+function updateWifiPickCount() {
+  if (wifiState.active) return;
+  const n = wifiSelected().length;
+  $('#wifi-pick-count').textContent = n ? `${n} selected` : 'Select one or more computers';
+  $('#wifi-start').disabled = n === 0;
+}
+
+function wifiBars(signal) {
+  const lit = Math.round((Math.max(0, Math.min(100, signal)) / 100) * 4);
+  return `<span class="wifi-bars" title="${signal}%">${[1, 2, 3, 4].map((i) => `<i class="${i <= lit ? 'on' : ''}" style="height:${2 + i * 2}px"></i>`).join('')}</span>`;
+}
+
+function wifiName(uuid) {
+  const m = state.machines.find((x) => x.machine_uuid === uuid);
+  return m ? machineName(m) : uuid;
+}
+
+/** Networks seen by every computer that has returned a scan. */
+function wifiCommon() {
+  const reported = wifiState.uuids
+    .map((u) => wifiState.reports[u])
+    .filter((r) => r && r.report && r.report.adapter_present && Array.isArray(r.report.networks) && r.report.networks.length);
+  if (!reported.length) return [];
+  let common = null;
+  for (const r of reported) {
+    const names = new Set(r.report.networks.map((n) => n.ssid));
+    common = common == null ? names : new Set([...common].filter((x) => names.has(x)));
+  }
+  return [...(common || [])].sort((a, b) => a.localeCompare(b));
+}
+
+function renderWifiCard(u) {
+  const r = wifiState.reports[u];
+  const name = esc(wifiName(u));
+  const pending = wifiPendingFor(u);
+  const machine = state.machines.find((m) => m.machine_uuid === u);
+  const online = r ? r.online : !!(machine && machine.online);
+  const onlineChip = `<span class="status ${online ? 'online' : ''}">${online ? 'online' : 'offline'}</span>`;
+  const rep = r && r.report;
+
+  // The staged-network line: the heart of the two-step flow.
+  let pend = '';
+  if (pending) {
+    const onIt = rep && rep.connected_ssid === pending.ssid;
+    if (onIt) pend = `<p class="ready on"><span class="dot"></span>Connected to <b>${esc(pending.ssid)}</b></p>`;
+    else if (pending.saved) pend = `<p class="ready"><span class="dot"></span>Ready to connect to <b>${esc(pending.ssid)}</b></p>`;
+    else if (online) pend = `<p class="state">Saving <b>${esc(pending.ssid)}</b>…</p>`;
+    else pend = `<p class="state">Offline — will save <b>${esc(pending.ssid)}</b> when it comes online</p>`;
+  }
+
+  // Clear the in-flight "Connecting…" marker once the switch took, or after a while.
+  const cx = wifiState.connecting[u];
+  if (cx && ((rep && rep.connected_ssid === cx.ssid) || Date.now() - cx.at > 90000)) delete wifiState.connecting[u];
+  const connectingTo = wifiState.connecting[u] && wifiState.connecting[u].ssid;
+
+  let body = '';
+  if (!r) {
+    body = '<p class="state">Waiting for this computer to check in…</p>';
+  } else if (!rep) {
+    body = `<p class="state">${r.online ? 'Checked in. Waiting for a scan…' : 'Offline. It will report when it comes online.'}</p>`;
+  } else if (!rep.adapter_present) {
+    body = '<p class="state bad">No Wi-Fi adapter on this computer.</p>';
+  } else {
+    const conn = rep.connected_ssid ? `On <b>${esc(rep.connected_ssid)}</b>` : 'Not connected';
+    const nets = (rep.networks || []).map((n) => {
+      const tags = `${n.saved ? '<span class="lock" title="A saved profile exists">saved</span>' : ''}${n.security && n.security !== 'Open' ? `<span class="lock" title="${esc(n.security)}">🔒</span>` : ''}`;
+      // A saved network can be joined with no password — the profile already holds it.
+      let action = '';
+      if (n.connected) action = '<span class="wifi-net-on">on</span>';
+      else if (connectingTo === n.ssid) action = '<button class="wifi-net-go small" type="button" disabled>Connecting…</button>';
+      else if (n.saved) action = `<button class="wifi-net-go small" type="button" data-conn-uuid="${esc(u)}" data-conn-ssid="${esc(n.ssid)}" title="This computer already has this network's password saved — connect without typing it">Connect</button>`;
+      return `<div class="wifi-net ${n.connected ? 'connected' : ''}">
+        <button class="wifi-net-main" type="button" data-ssid="${esc(n.ssid)}" title="Put this network name in the box above">
+          <span class="name">${esc(n.ssid)}</span>
+          <span class="meta">${tags}${wifiBars(n.signal)}</span>
+        </button>${action}
+      </div>`;
+    }).join('') || '<p class="state">No networks in range.</p>';
+    const note = connectingTo ? `<p class="state">Connecting to <b>${esc(connectingTo)}</b>… this takes a few seconds.</p>` : '';
+    body = `<p class="conn">${conn}</p>${note}<div class="wifi-nets">${nets}</div>`;
+  }
+
+  // Only failures are worth surfacing; progress is shown by the staged line.
+  let fail = '';
+  if (r && r.last && r.last.done && !r.last.ok) {
+    const kindText = { wifi_scan: 'Scan', wifi_save: 'Save', wifi_connect: 'Connect' }[r.last.kind] || r.last.kind;
+    fail = `<p class="state bad">${kindText} failed: ${esc(r.last.error || 'unknown error')}</p>`;
+  }
+  return `<div class="wifi-comp"><div class="head"><h4>${name}</h4>${onlineChip}</div>${pend}${fail}${body}</div>`;
+}
+
+function renderWifiLive() {
+  const readyN = wifiState.uuids.filter((u) => { const p = wifiPendingFor(u); return p && p.saved; }).length;
+  if (wifiState.active) {
+    const remaining = Math.max(0, Math.round((wifiState.until - Date.now()) / 1000));
+    const liveCount = wifiState.uuids.filter((u) => wifiState.reports[u] && wifiState.reports[u].live).length;
+    const paused = remaining <= 0 && liveCount === 0;
+    $('#wifi-live-badge').classList.toggle('online', !paused);
+    $('#wifi-live-badge').textContent = paused ? 'Session paused' : 'Live';
+    $('#wifi-live-info').textContent = paused
+      ? 'The fast check-in window closed. Press Scan all to reopen it.'
+      : `${wifiState.sessionUuids.length} computer${wifiState.sessionUuids.length === 1 ? '' : 's'} in session · checking in every ${wifiState.interval}s · about ${Math.ceil(remaining / 60)} min left`;
+  } else {
+    $('#wifi-live-badge').classList.remove('online');
+    $('#wifi-live-badge').textContent = 'Staged';
+    $('#wifi-live-info').textContent = `${readyN} computer${readyN === 1 ? '' : 's'} ready to connect. Press Connect now to switch them, or start a live session above to save more.`;
+  }
+
+  // Common networks only make sense while scans are coming in (a live session).
+  $('#wifi-common-card').hidden = !wifiState.active;
+  if (wifiState.active) {
+    const common = wifiCommon();
+    $('#wifi-common').innerHTML = common.length
+      ? common.map((s) => `<button class="pill" type="button" data-ssid="${esc(s)}">${esc(s)}</button>`).join('')
+      : '<span class="hint" style="margin:0">Waiting for the first scans to come back…</span>';
+  }
+
+  $('#wifi-scan-all').disabled = !wifiState.active;
+  $('#wifi-connect-btn').disabled = readyN === 0;
+  $('#wifi-computers').innerHTML = wifiState.uuids.map(renderWifiCard).join('') || '<p class="hint">No computers selected yet.</p>';
+}
+
+async function wifiPollOnce() {
+  const results = await Promise.allSettled(
+    wifiState.uuids.map((u) => api(`/machines/${encodeURIComponent(u)}/wifi`).then((d) => [u, d]))
+  );
+  for (const res of results) {
+    if (res.status === 'fulfilled') {
+      const [u, d] = res.value;
+      wifiState.reports[u] = d;
+    }
+  }
+  renderWifiLive();
+}
+
+function wifiStopPolling() {
+  if (wifiState.timer) { clearTimeout(wifiState.timer); wifiState.timer = null; }
+}
+
+function wifiPoll() {
+  wifiStopPolling();
+  const tick = async () => {
+    const shown = wifiState.active || wifiState.staged.length;
+    if (!shown || state.page !== 'wifi' || $('#app').hidden) { wifiStopPolling(); return; }
+    if (document.visibilityState === 'visible') {
+      try { await wifiPollOnce(); } catch { /* transient; try again next tick */ }
+    } else {
+      renderWifiLive();
+    }
+    wifiState.timer = setTimeout(tick, wifiState.active ? 4000 : 10000);
+  };
+  tick();
+}
+
+/** Shows the setup card, the live area, or both, and enables the right buttons. */
+function showWifiArea() {
+  $('#wifi-setup').hidden = wifiState.active;
+  $('#wifi-live').hidden = !(wifiState.active || wifiState.staged.length);
+  const saveBtn = $('#wifi-save-btn');
+  if (saveBtn) {
+    saveBtn.disabled = !wifiState.active;
+    saveBtn.title = wifiState.active ? '' : 'Start a live session and pick computers first';
+  }
+  renderWifiLive();
+}
+
+async function loadWifi() {
+  await loadMachines();
+  await refreshStaged();
+  renderWifiPick();
+  showWifiArea();
+  if (wifiState.active || wifiState.staged.length) wifiPoll();
+  else wifiStopPolling();
+}
+
+function wifiStart() {
+  const uuids = wifiSelected();
+  if (!uuids.length) return;
+  guarded($('#wifi-setup-msg'), async () => {
+    const res = await api('/wifi/live', { method: 'POST', body: { uuids } });
+    wifiState.active = true;
+    wifiState.sessionUuids = uuids;
+    wifiState.until = (res.until || 0) * 1000;
+    wifiState.interval = res.interval_s || 5;
+    recomputeWifiUuids();
+    renderWifiPick();
+    showWifiArea();
+    await Promise.allSettled(uuids.map((u) => api(`/machines/${encodeURIComponent(u)}/wifi/scan`, { method: 'POST' })));
+    wifiPoll();
+  });
+}
+
+function wifiEnd() {
+  wifiState.active = false;
+  wifiState.sessionUuids = [];
+  recomputeWifiUuids();
+  renderWifiPick();
+  showWifiArea();
+  if (wifiState.staged.length) wifiPoll(); else wifiStopPolling();
+  setMsg($('#wifi-setup-msg'), 'Live session ended. The computers return to their normal check-in on their own. Saved networks stay ready.', false);
+}
+
+function wifiScanAll() {
+  if (!wifiState.active) return;
+  guarded($('#wifi-connect-msg'), async () => {
+    const res = await api('/wifi/live', { method: 'POST', body: { uuids: wifiState.sessionUuids } });
+    wifiState.until = (res.until || 0) * 1000;
+    await Promise.allSettled(wifiState.sessionUuids.map((u) => api(`/machines/${encodeURIComponent(u)}/wifi/scan`, { method: 'POST' })));
+    setMsg($('#wifi-connect-msg'), 'Scan requested on every computer in the session.', false);
+    wifiPoll();
+  });
+}
+
+// Step 1: save the network + password onto the session's computers (no connect).
+function wifiSave() {
+  if (!wifiState.active) { setMsg($('#wifi-connect-msg'), 'Start a live session and pick computers first.', true); return; }
+  const ssid = $('#wifi-ssid').value.trim();
+  const password = $('#wifi-pass').value;
+  if (!ssid) { setMsg($('#wifi-connect-msg'), 'Enter a network name.', true); return; }
+  guarded($('#wifi-connect-msg'), async () => {
+    const res = await api('/wifi/live', { method: 'POST', body: { uuids: wifiState.sessionUuids } });
+    wifiState.until = (res.until || 0) * 1000;
+    const body = { ssid, password };
+    const done = await Promise.allSettled(
+      wifiState.sessionUuids.map((u) => api(`/machines/${encodeURIComponent(u)}/wifi/save`, { method: 'POST', body }))
+    );
+    const failed = done.filter((d) => d.status === 'rejected').length;
+    setMsg($('#wifi-connect-msg'), failed
+      ? `Saving on ${done.length - failed} computer${done.length - failed === 1 ? '' : 's'}; ${failed} could not be queued.`
+      : `“${ssid}” is being saved on all ${done.length} computer${done.length === 1 ? '' : 's'}. Each shows “Ready to connect” once stored — then press Connect now, today or any day later.`, failed > 0);
+    await refreshStaged();
+    showWifiArea();
+    wifiPoll();
+  });
+}
+
+// Step 2: tell every ready computer to switch to its saved network.
+function wifiConnectAll() {
+  const targets = wifiState.uuids.filter((u) => { const p = wifiPendingFor(u); return p && p.saved; });
+  if (!targets.length) { setMsg($('#wifi-connect-msg'), 'No computer is ready yet. Save a network first.', true); return; }
+  guarded($('#wifi-connect-msg'), async () => {
+    const res = await api('/wifi/live', { method: 'POST', body: { uuids: targets } });
+    wifiState.until = (res.until || 0) * 1000;
+    const done = await Promise.allSettled(
+      targets.map((u) => api(`/machines/${encodeURIComponent(u)}/wifi/connect`, { method: 'POST', body: {} }))
+    );
+    const failed = done.filter((d) => d.status === 'rejected').length;
+    setMsg($('#wifi-connect-msg'), failed
+      ? `Connect sent to ${done.length - failed} computer${done.length - failed === 1 ? '' : 's'}; ${failed} could not be queued.`
+      : `Connect sent to all ${done.length} ready computer${done.length === 1 ? '' : 's'}. Each switches at its next check-in; watch the cards.`, failed > 0);
+    wifiPoll();
+  });
+}
+
+$('#wifi-pick').addEventListener('change', updateWifiPickCount);
+$('#wifi-select-online').addEventListener('click', () => {
+  $$('#wifi-pick input[type="checkbox"]').forEach((c) => {
+    const m = state.machines.find((x) => x.machine_uuid === c.value);
+    c.checked = !!(m && m.online);
+  });
+  updateWifiPickCount();
+});
+$('#wifi-select-none').addEventListener('click', () => {
+  $$('#wifi-pick input[type="checkbox"]').forEach((c) => (c.checked = false));
+  updateWifiPickCount();
+});
+$('#wifi-start').addEventListener('click', wifiStart);
+$('#wifi-end').addEventListener('click', wifiEnd);
+$('#wifi-scan-all').addEventListener('click', wifiScanAll);
+$('#wifi-save-form').addEventListener('submit', (e) => { e.preventDefault(); wifiSave(); });
+$('#wifi-connect-btn').addEventListener('click', wifiConnectAll);
+// Joins one computer to a network it already has saved — no password needed.
+function wifiConnectSaved(uuid, ssid) {
+  wifiState.connecting[uuid] = { ssid, at: Date.now() };
+  renderWifiLive(); // instant "Connecting…" feedback right on the row
+  guarded($('#wifi-connect-msg'), async () => {
+    await api(`/machines/${encodeURIComponent(uuid)}/wifi/connect`, { method: 'POST', body: { ssid } });
+    setMsg($('#wifi-connect-msg'), `Connecting ${wifiName(uuid)} to “${ssid}” with its saved password… it switches within a few seconds.`, false);
+    wifiPoll();
+  });
+}
+
+// Clicking a network name (a card or the common list) fills the Save form.
+function wifiFillSsid(e) {
+  const b = e.target.closest('[data-ssid]');
+  if (!b) return;
+  $('#wifi-ssid').value = b.dataset.ssid;
+  $('#wifi-pass').focus();
+}
+$('#wifi-computers').addEventListener('click', (e) => {
+  const go = e.target.closest('[data-conn-ssid]');
+  if (go) { wifiConnectSaved(go.dataset.connUuid, go.dataset.connSsid); return; }
+  wifiFillSsid(e);
+});
+$('#wifi-common').addEventListener('click', wifiFillSsid);
+
+// ---------------------------------------------------------------------------
 // Navigation and loading
 // ---------------------------------------------------------------------------
 
@@ -1447,6 +1796,7 @@ const PAGES = {
   words: { title: 'Blacklist words', filters: true, load: () => Promise.all([loadMachines(), loadWords()]) },
   categories: { title: 'Categories', filters: false, load: loadCategories },
   machines: { title: 'Computers', filters: false, load: loadMachines },
+  wifi: { title: 'Wi-Fi', filters: false, load: loadWifi },
   settings: { title: 'Settings', filters: false, load: loadSettings },
   // The pages that are not about a single organisation.
   orgs: { title: 'Organisations', filters: false, all: true, load: loadOrgs },
@@ -1474,6 +1824,8 @@ function go(page) {
   // Owner-only pages are off limits to members.
   if ((page === 'orgs' || page === 'users') && !isOwner()) page = 'overview';
   if (page === 'settings' && !(isOwner() || can('settings'))) page = 'overview';
+  if (page === 'wifi' && !can('control')) page = 'overview';
+  if (page !== 'wifi') wifiStopPolling();
   // Nothing to show until there is an organisation: start by creating one.
   if (state.org == null) page = isOwner() ? 'orgs' : 'overview';
   state.page = page;

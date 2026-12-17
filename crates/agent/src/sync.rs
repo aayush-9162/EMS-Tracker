@@ -9,7 +9,7 @@
 use crate::config;
 use crate::core::{lock, Shared};
 use anyhow::anyhow;
-use ems_proto::{AgentCommand, AgentUpdate, Batch, CommandKind, Inventory, SyncRequest, SyncResponse, KEY_HEADER, PROTOCOL_VERSION};
+use ems_proto::{AgentCommand, AgentUpdate, Batch, CommandKind, CommandResult, Inventory, SyncRequest, SyncResponse, KEY_HEADER, PROTOCOL_VERSION};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -57,7 +57,7 @@ fn describe(err: ureq::Error) -> anyhow::Error {
 }
 
 /// One request, made on a worker thread because the HTTP client blocks.
-async fn post(http: &ureq::Agent, shared: &Arc<Shared>, batch: Option<Batch>, inventory: Option<Inventory>) -> anyhow::Result<SyncResponse> {
+async fn post(http: &ureq::Agent, shared: &Arc<Shared>, batch: Option<Batch>, inventory: Option<Inventory>, results: Vec<CommandResult>) -> anyhow::Result<SyncResponse> {
     let (http, shared) = (http.clone(), shared.clone());
     tokio::task::spawn_blocking(move || {
         let request = SyncRequest {
@@ -70,6 +70,7 @@ async fn post(http: &ureq::Agent, shared: &Arc<Shared>, batch: Option<Batch>, in
             policy_hash: shared.policy.borrow().hash(),
             batch,
             inventory,
+            results,
         };
         let mut call = http.post(config::sync_url(&shared.cfg.server_url));
         if let Some(key) = &shared.cfg.key {
@@ -91,6 +92,9 @@ async fn sync(http: &ureq::Agent, shared: &Arc<Shared>) -> anyhow::Result<(Optio
     let mut inventory = pending_inventory.clone();
     let mut update = None;
     let mut command = None;
+    // Outcomes of earlier Wi-Fi instructions ride up on the first request of
+    // this round; they are cleared from the queue only once it succeeds.
+    let mut results = lock(&shared.pending_results).clone();
     for _ in 0..MAX_DRAIN {
         let batch = lock(&shared.spool).next_batch();
         if let Some(b) = &batch {
@@ -102,7 +106,12 @@ async fn sync(http: &ureq::Agent, shared: &Arc<Shared>) -> anyhow::Result<(Optio
         }
         let had_batch = batch.is_some();
         let sending_inventory = inventory.is_some();
-        let reply = post(http, shared, batch, inventory.take()).await?;
+        let sent_results = std::mem::take(&mut results);
+        let sent_ids: Vec<i64> = sent_results.iter().map(|r| r.id).collect();
+        let reply = post(http, shared, batch, inventory.take(), sent_results).await?;
+        if !sent_ids.is_empty() {
+            lock(&shared.pending_results).retain(|r| !sent_ids.contains(&r.id));
+        }
         if sending_inventory {
             // The request was accepted, so the server now holds this snapshot.
             if let Some(inv) = &pending_inventory {
@@ -122,6 +131,32 @@ async fn sync(http: &ureq::Agent, shared: &Arc<Shared>) -> anyhow::Result<(Optio
         }
     }
     Ok((update, command))
+}
+
+/// Carries out a Wi-Fi instruction and turns it into a result to send back.
+fn handle_wifi(cmd: &AgentCommand) -> CommandResult {
+    let fail = |e: anyhow::Error| CommandResult { id: cmd.id, ok: false, error: Some(format!("{e:#}")), wifi: None };
+    match cmd.kind {
+        CommandKind::WifiScan => match crate::wifi::scan() {
+            Ok(report) => CommandResult { id: cmd.id, ok: true, error: None, wifi: Some(report) },
+            Err(e) => fail(e),
+        },
+        CommandKind::WifiSave => {
+            let ssid = cmd.ssid.clone().unwrap_or_default();
+            match crate::wifi::save(&ssid, cmd.secret.as_deref()) {
+                Ok(()) => CommandResult { id: cmd.id, ok: true, error: None, wifi: None },
+                Err(e) => fail(e),
+            }
+        }
+        CommandKind::WifiConnect => {
+            let ssid = cmd.ssid.clone().unwrap_or_default();
+            match crate::wifi::connect(&ssid, cmd.secret.as_deref()) {
+                Ok(()) => CommandResult { id: cmd.id, ok: true, error: None, wifi: None },
+                Err(e) => fail(e),
+            }
+        }
+        _ => CommandResult { id: cmd.id, ok: false, error: Some("not a Wi-Fi instruction".into()), wifi: None },
+    }
 }
 
 /// Runs for the life of the agent.
@@ -158,16 +193,30 @@ pub async fn run(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
                 // A restart or shutdown is carried out after everything waiting has gone up.
                 if let Some(cmd) = command {
                     crate::log!("server asked this computer to {}", cmd.kind.as_str());
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let result = match cmd.kind {
-                            CommandKind::Lock => crate::launcher::lock_active_sessions(),
-                            CommandKind::Restart | CommandKind::Shutdown => crate::power::execute(&cmd),
-                        };
-                        if let Err(e) = result {
-                            crate::log!("could not carry out the {}: {e:#}", cmd.kind.as_str());
+                    match cmd.kind {
+                        // Reporting instructions (Wi-Fi): do the work, queue the
+                        // outcome, and nudge a check-in so it goes back promptly.
+                        CommandKind::WifiScan | CommandKind::WifiSave | CommandKind::WifiConnect => {
+                            let result = tokio::task::spawn_blocking(move || handle_wifi(&cmd))
+                                .await
+                                .unwrap_or_else(|e| CommandResult { id: 0, ok: false, error: Some(format!("the task failed: {e}")), wifi: None });
+                            lock(&shared.pending_results).push(result);
+                            shared.sync_now.notify_one();
                         }
-                    })
-                    .await;
+                        _ => {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let result = match cmd.kind {
+                                    CommandKind::Lock => crate::launcher::lock_active_sessions(),
+                                    CommandKind::Restart | CommandKind::Shutdown => crate::power::execute(&cmd),
+                                    _ => Ok(()),
+                                };
+                                if let Err(e) = result {
+                                    crate::log!("could not carry out the {}: {e:#}", cmd.kind.as_str());
+                                }
+                            })
+                            .await;
+                        }
+                    }
                 }
                 // Everything waiting has been handed over, so this is the moment to change programs.
                 match update {

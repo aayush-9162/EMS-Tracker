@@ -60,6 +60,10 @@ pub struct SyncRequest {
     /// uploaded, so most check-ins carry nothing here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory: Option<Inventory>,
+    /// Outcomes of instructions that report back (Wi-Fi scan/connect),
+    /// carried on the next check-in after the agent has carried them out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<CommandResult>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -91,6 +95,13 @@ pub enum CommandKind {
     Shutdown,
     /// Lock the screen, so the signed-in person must sign in again.
     Lock,
+    /// List the Wi-Fi networks the computer can see, and which it is on.
+    WifiScan,
+    /// Save a Wi-Fi profile (name + password) locally without connecting, so
+    /// the computer is ready to join it later. Uses the command's `ssid`/`secret`.
+    WifiSave,
+    /// Join (or re-key) a Wi-Fi network. Uses the command's `ssid`/`secret`.
+    WifiConnect,
 }
 
 impl CommandKind {
@@ -99,6 +110,9 @@ impl CommandKind {
             CommandKind::Restart => "restart",
             CommandKind::Shutdown => "shutdown",
             CommandKind::Lock => "lock",
+            CommandKind::WifiScan => "wifi_scan",
+            CommandKind::WifiSave => "wifi_save",
+            CommandKind::WifiConnect => "wifi_connect",
         }
     }
     pub fn parse(s: &str) -> Option<CommandKind> {
@@ -106,8 +120,16 @@ impl CommandKind {
             "restart" => Some(CommandKind::Restart),
             "shutdown" => Some(CommandKind::Shutdown),
             "lock" => Some(CommandKind::Lock),
+            "wifi_scan" => Some(CommandKind::WifiScan),
+            "wifi_save" => Some(CommandKind::WifiSave),
+            "wifi_connect" => Some(CommandKind::WifiConnect),
             _ => None,
         }
+    }
+    /// Whether this instruction reports a result the console waits for
+    /// (as opposed to restart/shutdown/lock, which just happen).
+    pub fn reports_result(self) -> bool {
+        matches!(self, CommandKind::WifiScan | CommandKind::WifiSave | CommandKind::WifiConnect)
     }
 }
 
@@ -123,6 +145,55 @@ pub struct AgentCommand {
     /// A short note shown to that person while the warning counts down.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// For `WifiConnect`: the network name to join.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssid: Option<String>,
+    /// For `WifiConnect`: the network password (empty/none for an open network).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+}
+
+/// The outcome of one instruction the agent carried out and reports back.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CommandResult {
+    /// Matches the [`AgentCommand::id`] this answers.
+    pub id: i64,
+    pub ok: bool,
+    /// A short reason when `ok` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Present for a Wi-Fi scan: what the computer can see.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi: Option<WifiReport>,
+}
+
+/// One Wi-Fi network a computer can currently see.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    /// Signal quality, 0-100.
+    #[serde(default)]
+    pub signal: u8,
+    /// Human label of the security, e.g. "WPA2-Personal" or "Open".
+    #[serde(default)]
+    pub security: String,
+    /// True for the network the computer is connected to right now.
+    #[serde(default)]
+    pub connected: bool,
+    /// True when the computer already has a saved profile for this network.
+    #[serde(default)]
+    pub saved: bool,
+}
+
+/// A computer's Wi-Fi picture at scan time.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WifiReport {
+    /// False when the computer has no usable Wi-Fi adapter (e.g. desktop on cable).
+    pub adapter_present: bool,
+    /// The network the computer is on, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_ssid: Option<String>,
+    pub networks: Vec<WifiNetwork>,
 }
 
 /// The agent program the server wants a computer to run.
@@ -832,7 +903,7 @@ mod tests {
 
     #[test]
     fn a_command_rides_on_the_reply_and_round_trips() {
-        let cmd = AgentCommand { id: 42, kind: CommandKind::Restart, delay_s: 60, message: Some("Saving? You have a minute.".into()) };
+        let cmd = AgentCommand { id: 42, kind: CommandKind::Restart, delay_s: 60, message: Some("Saving? You have a minute.".into()), ssid: None, secret: None };
         let reply = SyncResponse { ok: true, command: Some(cmd.clone()), ..Default::default() };
         let back: SyncResponse = serde_json::from_str(&serde_json::to_string(&reply).unwrap()).unwrap();
         assert_eq!(back.command, Some(cmd));

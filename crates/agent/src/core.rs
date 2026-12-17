@@ -25,6 +25,9 @@ pub struct Shared {
     /// A fresh system-and-programs snapshot waiting to go up at the next
     /// check-in, set when it differs from the last one uploaded.
     pub pending_inventory: Mutex<Option<Inventory>>,
+    /// Outcomes of reporting instructions (Wi-Fi scan/connect) waiting to be
+    /// sent back on the next check-in.
+    pub pending_results: Mutex<Vec<ems_proto::CommandResult>>,
     /// Woken when a development run must end so that an update can replace it.
     pub quit: Notify,
     /// Fingerprint of the program that is running, sent with every check-in.
@@ -139,6 +142,7 @@ pub fn init(ctx: Ctx) -> anyhow::Result<Arc<Shared>> {
         status: watch::channel(status).0,
         sync_now: Notify::new(),
         pending_inventory: Mutex::new(None),
+        pending_results: Mutex::new(Vec::new()),
         quit: Notify::new(),
         exe_sha: crate::update::own_fingerprint(),
         sessions: Mutex::new(HashMap::new()),

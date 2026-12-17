@@ -133,6 +133,7 @@ async fn check_in(opts: &Opts, hostname: &str, policy_hash: &str, batch: Option<
         policy_hash: policy_hash.into(),
         batch,
         inventory: None,
+        results: Vec::new(),
     };
     let body = serde_json::to_string(&request)?;
     let headers: Vec<(&str, &str)> = opts.key.as_deref().map(|k| vec![(KEY_HEADER, k)]).unwrap_or_default();

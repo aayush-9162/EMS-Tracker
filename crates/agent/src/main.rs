@@ -49,6 +49,8 @@ mod spool;
 mod sync;
 #[cfg(windows)]
 mod update;
+#[cfg(windows)]
+mod wifi;
 
 /// The version, kept in the program as text the server can find: it reads
 /// the version of the agent it hands out from the file, without running it.

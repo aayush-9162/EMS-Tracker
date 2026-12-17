@@ -858,14 +858,138 @@ async fn command_machine(
     Json(body): Json<CommandBody>,
 ) -> ApiResult<Json<Value>> {
     let kind = body.kind.as_deref().and_then(ems_proto::CommandKind::parse).ok_or_else(|| ApiError::bad("bad_command"))?;
+    // Wi-Fi instructions have their own endpoints (they take a network/password).
+    if kind.reports_result() {
+        return Err(ApiError::bad("bad_command"));
+    }
     let id = machine_id_of(&st, org, &uuid).await?;
     // A warning the person can read, and not so long it is forgotten.
     let delay_s = body.delay_s.unwrap_or(60).clamp(0, 600);
     let message = body.message.map(|m| ems_proto::truncate(m.trim(), 300)).filter(|m| !m.is_empty());
-    st.queue_command(id, kind, delay_s, message, &admin.username).await?;
+    st.queue_command(id, kind, delay_s, message, None, None, &admin.username).await?;
     crate::logln!("{} queued for {:?} by {:?}", kind.as_str(), uuid, admin.username);
     let online = st.online_ids(org).contains(&id);
     Ok(Json(json!({ "ok": true, "kind": kind.as_str(), "online": online, "within_s": st.policy.settings(org).upload_interval_s })))
+}
+
+#[derive(Deserialize)]
+struct WifiConnectBody {
+    ssid: Option<String>,
+    password: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LiveBody {
+    uuids: Vec<String>,
+}
+
+/// Puts the chosen computers into live mode (fast polling) so the Wi-Fi tools
+/// respond in seconds. Any later action keeps the window open.
+///   POST /api/wifi/live   body: { "uuids": [...] }
+async fn wifi_live(State(st): St, OrgId(org): OrgId, Json(body): Json<LiveBody>) -> ApiResult<Json<Value>> {
+    let mut machines = Vec::new();
+    let mut ids = Vec::new();
+    let online = st.online_ids(org);
+    for uuid in body.uuids.iter().take(500) {
+        if let Ok(id) = machine_id_of(&st, org, uuid).await {
+            ids.push(id);
+            machines.push(json!({ "uuid": uuid, "online": online.contains(&id) }));
+        }
+    }
+    let until = st.start_fast_poll(&ids);
+    Ok(Json(json!({ "ok": true, "until": until, "interval_s": AppState::FAST_POLL_INTERVAL_S, "machines": machines })))
+}
+
+/// Asks a computer to list the Wi-Fi networks it can see. It also enters live
+/// mode, so the scan lands and reports back within seconds.
+///   POST /api/machines/{uuid}/wifi/scan
+async fn wifi_scan(State(st): St, OrgId(org): OrgId, axum::Extension(admin): axum::Extension<crate::auth::Admin>, Path(uuid): Path<String>) -> ApiResult<Json<Value>> {
+    let id = machine_id_of(&st, org, &uuid).await?;
+    st.start_fast_poll(&[id]);
+    st.queue_command(id, ems_proto::CommandKind::WifiScan, 0, None, None, None, &admin.username).await?;
+    crate::logln!("wifi scan queued for {uuid:?} by {:?}", admin.username);
+    let online = st.online_ids(org).contains(&id);
+    Ok(Json(json!({ "ok": true, "online": online, "interval_s": AppState::FAST_POLL_INTERVAL_S })))
+}
+
+/// Saves a Wi-Fi network (name + password) on a computer WITHOUT connecting.
+/// The computer stores it locally and reports "ready"; it stays ready for days
+/// until a later connect. This is the first, safe half of a staged change.
+///   POST /api/machines/{uuid}/wifi/save   body: { "ssid": "...", "password"?: "..." }
+async fn wifi_save(
+    State(st): St,
+    OrgId(org): OrgId,
+    axum::Extension(admin): axum::Extension<crate::auth::Admin>,
+    Path(uuid): Path<String>,
+    Json(body): Json<WifiConnectBody>,
+) -> ApiResult<Json<Value>> {
+    let ssid = body.ssid.map(|s| ems_proto::truncate(s.trim(), 64)).filter(|s| !s.is_empty()).ok_or_else(|| ApiError::bad("ssid_required"))?;
+    let secret = body.password.map(|p| ems_proto::truncate(&p, 128)).filter(|p| !p.is_empty());
+    let id = machine_id_of(&st, org, &uuid).await?;
+    st.stage_wifi(id, ssid.clone(), secret.clone()).await?;
+    st.start_fast_poll(&[id]);
+    st.queue_command(id, ems_proto::CommandKind::WifiSave, 0, None, Some(ssid.clone()), secret, &admin.username).await?;
+    crate::logln!("wifi save of {ssid:?} queued for {uuid:?} by {:?}", admin.username);
+    let online = st.online_ids(org).contains(&id);
+    Ok(Json(json!({ "ok": true, "online": online, "interval_s": AppState::FAST_POLL_INTERVAL_S })))
+}
+
+/// Asks a computer to join a Wi-Fi network. With no body it connects to the
+/// network staged by an earlier save (so Connect works days later); a body
+/// with an ssid joins that one directly.
+///   POST /api/machines/{uuid}/wifi/connect   body (optional): { "ssid": "...", "password"?: "..." }
+async fn wifi_connect(
+    State(st): St,
+    OrgId(org): OrgId,
+    axum::Extension(admin): axum::Extension<crate::auth::Admin>,
+    Path(uuid): Path<String>,
+    Json(body): Json<WifiConnectBody>,
+) -> ApiResult<Json<Value>> {
+    let id = machine_id_of(&st, org, &uuid).await?;
+    // Prefer an explicit network; otherwise connect to whatever was staged.
+    let (ssid, secret) = match body.ssid.map(|s| ems_proto::truncate(s.trim(), 64)).filter(|s| !s.is_empty()) {
+        Some(ssid) => (ssid, body.password.map(|p| ems_proto::truncate(&p, 128)).filter(|p| !p.is_empty())),
+        None => st.wifi_pending_secret(id).await?.ok_or_else(|| ApiError::bad("nothing_staged"))?,
+    };
+    st.start_fast_poll(&[id]);
+    st.queue_command(id, ems_proto::CommandKind::WifiConnect, 0, None, Some(ssid.clone()), secret, &admin.username).await?;
+    crate::logln!("wifi connect to {ssid:?} queued for {uuid:?} by {:?}", admin.username);
+    let online = st.online_ids(org).contains(&id);
+    Ok(Json(json!({ "ok": true, "online": online, "interval_s": AppState::FAST_POLL_INTERVAL_S })))
+}
+
+/// The computers in this organisation that have a network staged, so the
+/// console can show the Save/Connect state even in a fresh session, days later.
+///   GET /api/wifi/staged
+async fn wifi_staged(State(st): St, OrgId(org): OrgId) -> ApiResult<Json<Value>> {
+    let machines: Vec<Value> = st
+        .staged_wifi(org)
+        .await?
+        .into_iter()
+        .map(|(uuid, ssid, saved, saved_at)| json!({ "uuid": uuid, "ssid": ssid, "saved": saved, "saved_at": saved_at }))
+        .collect();
+    Ok(Json(json!({ "ok": true, "machines": machines })))
+}
+
+/// The computer's latest Wi-Fi picture, whether it is live, how its most recent
+/// Wi-Fi instruction went, and any staged network. The console polls this.
+///   GET /api/machines/{uuid}/wifi
+async fn machine_wifi(State(st): St, OrgId(org): OrgId, Path(uuid): Path<String>) -> ApiResult<Json<Value>> {
+    let id = machine_id_of(&st, org, &uuid).await?;
+    let report = st.wifi_state(id).await?;
+    let report_json = report.as_ref().map(|(j, _)| serde_json::from_str::<Value>(j).unwrap_or(Value::Null));
+    let updated_at = report.as_ref().map(|(_, t)| *t);
+    let last = st.last_command_status(id).await?.map(|(kind, done, ok, error)| json!({ "kind": kind, "done": done, "ok": ok, "error": error }));
+    let pending = st.wifi_pending(id).await?.map(|(ssid, saved, saved_at)| json!({ "ssid": ssid, "saved": saved, "saved_at": saved_at }));
+    Ok(Json(json!({
+        "ok": true,
+        "live": st.is_live(id),
+        "online": st.online_ids(org).contains(&id),
+        "report": report_json,
+        "updated_at": updated_at,
+        "last": last,
+        "pending": pending,
+    })))
 }
 
 /// Cancels a restart or shutdown that has not reached the computer yet.
@@ -1396,6 +1520,12 @@ pub fn routes() -> axum::Router<Arc<AppState>> {
         .route("/api/machines/{uuid}/apps", get(machine_apps))
         .route("/api/machines/{uuid}/logs", get(machine_logs))
         .route("/api/machines/{uuid}/command", post(command_machine).delete(cancel_command))
+        .route("/api/machines/{uuid}/wifi", get(machine_wifi))
+        .route("/api/machines/{uuid}/wifi/scan", post(wifi_scan))
+        .route("/api/machines/{uuid}/wifi/save", post(wifi_save))
+        .route("/api/machines/{uuid}/wifi/connect", post(wifi_connect))
+        .route("/api/wifi/live", post(wifi_live))
+        .route("/api/wifi/staged", get(wifi_staged))
         .route("/api/system", get(system_overview))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/settings/api-key", post(create_api_key).delete(revoke_api_key))

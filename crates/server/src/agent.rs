@@ -119,10 +119,20 @@ pub async fn sync(
         store_inventory(&st, id, inv, public_ip).await?;
     }
 
+    // Outcomes of earlier reporting instructions (Wi-Fi scan/connect).
+    if !req.results.is_empty() {
+        st.store_results(id, req.results).await?;
+    }
+
     // A restart or shutdown waiting for this computer rides along on the reply.
     let command = st.take_command(id).await;
 
-    let policy = st.policy.effective(org, &host);
+    let mut policy = st.policy.effective(org, &host);
+    // In "live mode" the computer polls fast so the console can drive it; this
+    // simply overrides the interval it is told to use.
+    if let Some(interval) = st.fast_poll_interval(id) {
+        policy.upload_interval_s = interval;
+    }
     let changed = policy.hash() != req.policy_hash;
     // An agent that says which program it is running is told when the
     // server holds a different one. Older agents say nothing and are left alone.
@@ -263,18 +273,18 @@ mod tests {
         assert!(check_in(&st, &acme.agent_key, hello("PC-1")).await.unwrap().command.is_none());
         let id: i64 = st.db.read(|c| c.query_row("SELECT id FROM machines", [], |r| r.get(0))).await.unwrap();
 
-        st.queue_command(id, CommandKind::Restart, 60, None, "admin").await.unwrap();
+        st.queue_command(id, CommandKind::Restart, 60, None, None, None, "admin").await.unwrap();
         // The next check-in carries it, exactly once — so a reboot can never loop.
         assert_eq!(check_in(&st, &acme.agent_key, hello("PC-1")).await.unwrap().command.map(|c| c.kind), Some(CommandKind::Restart));
         assert!(check_in(&st, &acme.agent_key, hello("PC-1")).await.unwrap().command.is_none(), "never handed over twice");
 
         // A cancelled command is never delivered.
-        st.queue_command(id, CommandKind::Shutdown, 0, None, "admin").await.unwrap();
+        st.queue_command(id, CommandKind::Shutdown, 0, None, None, None, "admin").await.unwrap();
         assert_eq!(st.cancel_commands(id).await.unwrap(), 1);
         assert!(check_in(&st, &acme.agent_key, hello("PC-1")).await.unwrap().command.is_none());
 
         // An undelivered command survives a server restart (reload from the database).
-        st.queue_command(id, CommandKind::Restart, 60, None, "admin").await.unwrap();
+        st.queue_command(id, CommandKind::Restart, 60, None, None, None, "admin").await.unwrap();
         st.reload_commands().await.unwrap();
         assert!(check_in(&st, &acme.agent_key, hello("PC-1")).await.unwrap().command.is_some());
         // Only this organisation's computer is reachable; a command needs a real machine id.

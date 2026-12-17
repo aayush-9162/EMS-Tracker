@@ -146,17 +146,43 @@ CREATE TABLE IF NOT EXISTS inventory (
 
 -- Restart/shutdown instructions for a computer. One is handed to the computer
 -- at its next check-in (sent_at is set then) and never handed over again.
+-- Instructions for a computer. One is handed over at its next check-in (sent_at
+-- is set then) and never handed over again. Restart/shutdown/lock just happen;
+-- wifi_scan/wifi_connect report an outcome back (done_at/ok/result).
 CREATE TABLE IF NOT EXISTS commands (
   id          INTEGER PRIMARY KEY,
   machine_id  INTEGER NOT NULL,
-  kind        TEXT    NOT NULL,          -- 'restart' | 'shutdown'
+  kind        TEXT    NOT NULL,          -- restart | shutdown | lock | wifi_scan | wifi_connect
   delay_s     INTEGER NOT NULL DEFAULT 60,
   message     TEXT,
+  ssid        TEXT,                      -- wifi_connect: the network to join
+  secret      TEXT,                      -- wifi_connect: its password
   created_by  TEXT,
   created_at  INTEGER NOT NULL,
-  sent_at     INTEGER                    -- NULL until handed to the computer
+  sent_at     INTEGER,                   -- NULL until handed to the computer
+  done_at     INTEGER,                   -- set when a reporting command is answered
+  ok          INTEGER,                   -- 1/0 outcome of a reporting command
+  result      TEXT                       -- error text when ok = 0
 );
 CREATE INDEX IF NOT EXISTS commands_pending ON commands (machine_id) WHERE sent_at IS NULL;
+
+-- One row per computer: its latest Wi-Fi scan (networks + which it is on), JSON.
+CREATE TABLE IF NOT EXISTS wifi_state (
+  machine_id  INTEGER PRIMARY KEY,
+  report      TEXT    NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+
+-- A Wi-Fi network staged on a computer: saved locally first (ready to connect),
+-- then connected to later. One pending network per computer; kept for days.
+CREATE TABLE IF NOT EXISTS wifi_pending (
+  machine_id    INTEGER PRIMARY KEY,
+  ssid          TEXT    NOT NULL,
+  secret        TEXT,
+  saved         INTEGER NOT NULL DEFAULT 0,
+  requested_at  INTEGER NOT NULL,
+  saved_at      INTEGER
+);
 
 CREATE TABLE IF NOT EXISTS admins (
   id             INTEGER PRIMARY KEY,

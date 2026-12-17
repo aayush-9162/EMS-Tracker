@@ -223,6 +223,10 @@ pub struct AppState {
     /// keyed by machine id. The database is the lasting record; this is the
     /// fast path, so an ordinary check-in never touches the database for one.
     commands: Mutex<HashMap<i64, VecDeque<ems_proto::AgentCommand>>>,
+    /// "Live mode": machine id -> epoch second until which that computer polls
+    /// fast (every few seconds) so the console can drive it near-real-time.
+    /// In memory only; it simply lapses if the server restarts.
+    fast_poll: Mutex<HashMap<i64, i64>>,
     /// Each user's role and which organisations they may reach, kept in
     /// memory so a permission check never hits the database.
     users: RwLock<HashMap<i64, UserAccess>>,
@@ -241,6 +245,7 @@ impl AppState {
             agent: Default::default(),
             agent_stamp: Default::default(),
             commands: Default::default(),
+            fast_poll: Default::default(),
             users: Default::default(),
             limiter: Default::default(),
             started_s: now_s(),
@@ -590,17 +595,27 @@ impl AppState {
         let rows = self
             .db
             .read(|c| {
-                let mut s = c.prepare("SELECT id, machine_id, kind, delay_s, message FROM commands WHERE sent_at IS NULL ORDER BY id")?;
+                let mut s = c.prepare("SELECT id, machine_id, kind, delay_s, message, ssid, secret FROM commands WHERE sent_at IS NULL ORDER BY id")?;
                 let rows = s
-                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, u32>(3)?, r.get::<_, Option<String>>(4)?)))?
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, u32>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                        ))
+                    })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(rows)
             })
             .await?;
         let mut map: HashMap<i64, VecDeque<ems_proto::AgentCommand>> = HashMap::new();
-        for (id, machine_id, kind, delay_s, message) in rows {
+        for (id, machine_id, kind, delay_s, message, ssid, secret) in rows {
             if let Some(kind) = ems_proto::CommandKind::parse(&kind) {
-                map.entry(machine_id).or_default().push_back(ems_proto::AgentCommand { id, kind, delay_s, message });
+                map.entry(machine_id).or_default().push_back(ems_proto::AgentCommand { id, kind, delay_s, message, ssid, secret });
             }
         }
         *self.commands() = map;
@@ -609,20 +624,219 @@ impl AppState {
 
     /// Queues a restart or shutdown for one computer. It is handed over at the
     /// computer's next check-in.
-    pub async fn queue_command(&self, machine_id: i64, kind: ems_proto::CommandKind, delay_s: u32, message: Option<String>, by: &str) -> anyhow::Result<()> {
-        let (k, msg, who, now) = (kind.as_str(), message.clone(), by.to_string(), now_s());
+    pub async fn queue_command(
+        &self,
+        machine_id: i64,
+        kind: ems_proto::CommandKind,
+        delay_s: u32,
+        message: Option<String>,
+        ssid: Option<String>,
+        secret: Option<String>,
+        by: &str,
+    ) -> anyhow::Result<i64> {
+        let (k, msg, ss, sc, who, now) = (kind.as_str(), message.clone(), ssid.clone(), secret.clone(), by.to_string(), now_s());
+        // Wi-Fi instructions supersede their own kind: a new one drops any of the
+        // same kind not yet delivered to this computer. Commands are handed out one
+        // per check-in, so without this, rapid clicks pile into a slow backlog that
+        // looks like nothing is happening. (Restart/shutdown/lock are left alone.)
+        if kind.reports_result() {
+            let kk = k.to_string();
+            self.db
+                .write(move |tx| tx.execute("DELETE FROM commands WHERE machine_id = ?1 AND kind = ?2 AND sent_at IS NULL", params![machine_id, kk]))
+                .await?;
+            if let Some(q) = self.commands().get_mut(&machine_id) {
+                q.retain(|c| c.kind != kind);
+            }
+        }
         let id: i64 = self
             .db
             .write(move |tx| {
                 tx.query_row(
-                    "INSERT INTO commands (machine_id, kind, delay_s, message, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
-                    params![machine_id, k, delay_s, msg, who, now],
+                    "INSERT INTO commands (machine_id, kind, delay_s, message, ssid, secret, created_by, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id",
+                    params![machine_id, k, delay_s, msg, ss, sc, who, now],
                     |r| r.get(0),
                 )
             })
             .await?;
-        self.commands().entry(machine_id).or_default().push_back(ems_proto::AgentCommand { id, kind, delay_s, message });
+        self.commands().entry(machine_id).or_default().push_back(ems_proto::AgentCommand { id, kind, delay_s, message, ssid, secret });
+        Ok(id)
+    }
+
+    // -- live mode (fast polling) -------------------------------------------
+
+    /// How long a computer keeps polling fast with no further action before it
+    /// drops back to its normal interval.
+    const FAST_POLL_WINDOW_S: i64 = 600;
+    /// The interval a computer uses while it is in live mode.
+    pub const FAST_POLL_INTERVAL_S: u32 = 5;
+
+    /// Puts computers into (or extends) live mode: they poll fast until the
+    /// window lapses. Returns the epoch second the window now runs to.
+    pub fn start_fast_poll(&self, machine_ids: &[i64]) -> i64 {
+        let until = now_s() + Self::FAST_POLL_WINDOW_S;
+        let mut map = self.fast_poll.lock().unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, t| *t > now_s());
+        for id in machine_ids {
+            map.insert(*id, until);
+        }
+        until
+    }
+
+    /// The fast interval for a computer in live mode, or `None` to use its
+    /// organisation's normal interval. Any interaction keeps the window open.
+    pub fn fast_poll_interval(&self, machine_id: i64) -> Option<u32> {
+        let mut map = self.fast_poll.lock().unwrap_or_else(|p| p.into_inner());
+        match map.get(&machine_id) {
+            Some(&t) if t > now_s() => Some(Self::FAST_POLL_INTERVAL_S),
+            Some(_) => {
+                map.remove(&machine_id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Whether a computer is in live mode right now (for the console).
+    pub fn is_live(&self, machine_id: i64) -> bool {
+        self.fast_poll.lock().unwrap_or_else(|p| p.into_inner()).get(&machine_id).is_some_and(|&t| t > now_s())
+    }
+
+    // -- command results (Wi-Fi scan/connect) -------------------------------
+
+    /// Records the outcomes a computer reported for instructions it carried
+    /// out: the command rows are closed, and any Wi-Fi scan is stored.
+    pub async fn store_results(&self, machine_id: i64, results: Vec<ems_proto::CommandResult>) -> anyhow::Result<()> {
+        for res in results {
+            if let Some(wifi) = &res.wifi {
+                let json = serde_json::to_string(wifi).unwrap_or_else(|_| "{}".into());
+                let connected = wifi.connected_ssid.clone();
+                let now = now_s();
+                self.db
+                    .write(move |tx| {
+                        tx.execute(
+                            "INSERT INTO wifi_state (machine_id, report, updated_at) VALUES (?1, ?2, ?3)
+                             ON CONFLICT (machine_id) DO UPDATE SET report = excluded.report, updated_at = excluded.updated_at",
+                            params![machine_id, json, now],
+                        )?;
+                        // Once the computer is actually on the staged network, the staging is done.
+                        if let Some(ssid) = &connected {
+                            tx.execute("DELETE FROM wifi_pending WHERE machine_id = ?1 AND ssid = ?2", params![machine_id, ssid])?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+            }
+            let (id, ok, err, now) = (res.id, res.ok, res.error.clone(), now_s());
+            self.db
+                .write(move |tx| {
+                    tx.execute(
+                        "UPDATE commands SET done_at = ?1, ok = ?2, result = ?3 WHERE id = ?4 AND machine_id = ?5",
+                        params![now, ok as i64, err, id, machine_id],
+                    )?;
+                    // A completed "save" marks the staged network ready on this computer.
+                    if ok {
+                        tx.execute(
+                            "UPDATE wifi_pending SET saved = 1, saved_at = ?1
+                             WHERE machine_id = ?2 AND ssid = (SELECT ssid FROM commands WHERE id = ?3 AND kind = 'wifi_save')",
+                            params![now, machine_id, id],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
         Ok(())
+    }
+
+    /// Stages a network on a computer: remembers it (not yet saved) so the
+    /// console can show progress and offer Connect later, even days afterwards.
+    pub async fn stage_wifi(&self, machine_id: i64, ssid: String, secret: Option<String>) -> anyhow::Result<()> {
+        let now = now_s();
+        self.db
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO wifi_pending (machine_id, ssid, secret, saved, requested_at, saved_at)
+                     VALUES (?1, ?2, ?3, 0, ?4, NULL)
+                     ON CONFLICT (machine_id) DO UPDATE SET ssid = excluded.ssid, secret = excluded.secret, saved = 0, requested_at = excluded.requested_at, saved_at = NULL",
+                    params![machine_id, ssid, secret, now],
+                )
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// The network staged on a computer, if any: (ssid, saved, saved_at).
+    pub async fn wifi_pending(&self, machine_id: i64) -> anyhow::Result<Option<(String, bool, Option<i64>)>> {
+        Ok(self
+            .db
+            .read(move |c| {
+                c.query_row(
+                    "SELECT ssid, saved, saved_at FROM wifi_pending WHERE machine_id = ?1",
+                    [machine_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, Option<i64>>(2)?)),
+                )
+                .optional()
+            })
+            .await?)
+    }
+
+    /// The staged network's name and password, for queueing a connect later.
+    pub async fn wifi_pending_secret(&self, machine_id: i64) -> anyhow::Result<Option<(String, Option<String>)>> {
+        Ok(self
+            .db
+            .read(move |c| {
+                c.query_row("SELECT ssid, secret FROM wifi_pending WHERE machine_id = ?1", [machine_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .optional()
+            })
+            .await?)
+    }
+
+    /// Every computer in an organisation that has a staged network: (uuid, ssid, saved, saved_at).
+    pub async fn staged_wifi(&self, org: i64) -> anyhow::Result<Vec<(String, String, bool, Option<i64>)>> {
+        Ok(self
+            .db
+            .read(move |c| {
+                let mut s = c.prepare(
+                    "SELECT m.machine_uuid, p.ssid, p.saved, p.saved_at FROM wifi_pending p
+                     JOIN machines m ON m.id = p.machine_id WHERE m.org_id = ?1",
+                )?;
+                let rows = s
+                    .query_map([org], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, Option<i64>>(3)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await?)
+    }
+
+    /// The latest Wi-Fi report a computer sent, as stored JSON plus its time.
+    pub async fn wifi_state(&self, machine_id: i64) -> anyhow::Result<Option<(String, i64)>> {
+        Ok(self
+            .db
+            .read(move |c| {
+                c.query_row("SELECT report, updated_at FROM wifi_state WHERE machine_id = ?1", [machine_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                    .optional()
+            })
+            .await?)
+    }
+
+    /// The state of a computer's most recent reporting command (scan/connect):
+    /// `(kind, done, ok, error)` if one exists.
+    pub async fn last_command_status(&self, machine_id: i64) -> anyhow::Result<Option<(String, bool, bool, Option<String>)>> {
+        Ok(self
+            .db
+            .read(move |c| {
+                c.query_row(
+                    "SELECT kind, done_at IS NOT NULL, COALESCE(ok, 0), result FROM commands
+                     WHERE machine_id = ?1 AND kind IN ('wifi_scan', 'wifi_save', 'wifi_connect') ORDER BY id DESC LIMIT 1",
+                    [machine_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, Option<String>>(3)?)),
+                )
+                .optional()
+            })
+            .await?)
     }
 
     /// The instruction waiting for a computer, if any, taken for delivery and
